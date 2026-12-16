@@ -190,11 +190,11 @@ impl LlamaSwapClient {
     /// anything, but a started upstream with no root page answers 404 too. So on a 4xx `/running`
     /// is asked once: a model listed as `ready` or `starting` is a success, anything else is
     /// [`ClientError::LoadRefused`] with llama-swap's capped, sanitized reason, and a `/running`
-    /// that fails is [`ClientError::LoadUnconfirmed`]. 401 and 403 take the same path: they may
-    /// come from the started upstream (an engine with its own Host check refuses a proxied name
-    /// with 403) and not from llama-swap, so they mean a rejected key only when `/running`, behind
-    /// the same key check, is refused too. 5xx, redirects and network errors fail as for any
-    /// other call.
+    /// that fails is [`ClientError::LoadUnconfirmed`], except that a `/running` refusing the key
+    /// is [`ClientError::Unauthorized`]. 401 and 403 take the same path: they may come from the
+    /// started upstream (an engine with its own Host check refuses a proxied name with 403) and
+    /// not from llama-swap, so they mean a rejected key only when `/running`, behind the same key
+    /// check, is refused too. 5xx, redirects and network errors fail as for any other call.
     pub async fn load_model(&self, id: &str) -> Result<(), ClientError> {
         let path = format!("/upstream/{}/", encode_segment(id)?);
         let resp = self
@@ -224,7 +224,7 @@ impl LlamaSwapClient {
             Ok(_) => Err(ClientError::LoadRefused(reason)),
             Err(ClientError::Unauthorized) => Err(ClientError::Unauthorized),
             Err(_) => {
-                let mut msg = format!("llama-swap answered HTTP {code} and the model list could not be checked");
+                let mut msg = format!("the load answered HTTP {code} and the model list could not be checked");
                 if !reason.is_empty() {
                     msg = format!("{msg}: {reason}");
                 }
