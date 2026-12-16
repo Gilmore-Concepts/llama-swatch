@@ -551,7 +551,8 @@ export function createDashboard(settingsView: SettingsView, onOpenSettings: () =
         if (active && !confirm(`${card.name} has a request in flight. Unload anyway?`)) return;
         if (loading.has(card.id)) cancelled.add(card.id);
         unloadModel(card.id).catch((e) => {
-          // The load was not stopped after all, so its outcome is worth reporting again.
+          // The load was not stopped after all, so a load failure still to come is reported
+          // again. One that already arrived (rare: a load outlasts an unload) stays hidden.
           cancelled.delete(card.id);
           showToast(`Could not unload ${card.name}: ${String(e)}`);
         });
