@@ -370,7 +370,8 @@ async fn load_401_or_403_is_unauthorized_when_running_rejects_the_key_too() {
     let server = MockServer::start().await;
     Mock::given(path("/upstream/a/")).respond_with(ResponseTemplate::new(401)).mount(&server).await;
     Mock::given(path("/upstream/b/")).respond_with(ResponseTemplate::new(403)).mount(&server).await;
-    Mock::given(path("/running")).respond_with(ResponseTemplate::new(403)).mount(&server).await;
+    // expect(2): the old code returned Unauthorized without asking /running at all.
+    Mock::given(path("/running")).respond_with(ResponseTemplate::new(403)).expect(2).mount(&server).await;
     let client = LlamaSwapClient::new(&server.uri(), Some("k".into())).unwrap();
     assert_eq!(client.load_model("a").await, Err(ClientError::Unauthorized));
     assert_eq!(client.load_model("b").await, Err(ClientError::Unauthorized));
