@@ -524,6 +524,9 @@ export function createDashboard(settingsView: SettingsView, onOpenSettings: () =
   }
 
   const loading = new Set<string>();
+  /** Loads the user stopped with Unload: llama-swap aborts the start and fails the pending load
+   * request (HTTP 500), which is the cancel working, not an error to report. */
+  const cancelled = new Set<string>();
 
   // Fire and forget: the poller shows Loading, then Idle. Only a failure is reported.
   const actions: CardActions = {
@@ -534,14 +537,24 @@ export function createDashboard(settingsView: SettingsView, onOpenSettings: () =
       loading.add(card.id);
       render();
       loadModel(card.id)
-        .catch((e) => showToast(`Could not load ${card.name}: ${String(e)}`))
-        .finally(() => loading.delete(card.id));
+        .catch((e) => {
+          if (!cancelled.has(card.id)) showToast(`Could not load ${card.name}: ${String(e)}`);
+        })
+        .finally(() => {
+          loading.delete(card.id);
+          cancelled.delete(card.id);
+        });
     },
     unload(card, x, y, from) {
       openMenu(x, y, from, () => {
         const active = card.state.kind === "busy" || card.state.kind === "stalled";
         if (active && !confirm(`${card.name} has a request in flight. Unload anyway?`)) return;
-        unloadModel(card.id).catch((e) => showToast(`Could not unload ${card.name}: ${String(e)}`));
+        if (loading.has(card.id)) cancelled.add(card.id);
+        unloadModel(card.id).catch((e) => {
+          // The load was not stopped after all, so its outcome is worth reporting again.
+          cancelled.delete(card.id);
+          showToast(`Could not unload ${card.name}: ${String(e)}`);
+        });
       });
     },
   };
