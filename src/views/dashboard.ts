@@ -524,6 +524,11 @@ export function createDashboard(settingsView: SettingsView, onOpenSettings: () =
   }
 
   const loading = new Set<string>();
+  /** Loads the user stopped with Unload: llama-swap aborts the start and fails the pending load
+   * request (HTTP 500), which is the cancel working, not an error to report. One record per load
+   * attempt, so an unload settling after that load ended cannot touch the next one. */
+  type Cancel = { pending: number; stopped: boolean };
+  const cancels = new Map<string, Cancel>();
 
   // Fire and forget: the poller shows Loading, then Idle. Only a failure is reported.
   const actions: CardActions = {
@@ -534,14 +539,39 @@ export function createDashboard(settingsView: SettingsView, onOpenSettings: () =
       loading.add(card.id);
       render();
       loadModel(card.id)
-        .catch((e) => showToast(`Could not load ${card.name}: ${String(e)}`))
-        .finally(() => loading.delete(card.id));
+        .catch((e) => {
+          const c = cancels.get(card.id);
+          if (!c || (!c.stopped && c.pending === 0)) showToast(`Could not load ${card.name}: ${String(e)}`);
+        })
+        .finally(() => {
+          loading.delete(card.id);
+          cancels.delete(card.id);
+        });
     },
     unload(card, x, y, from) {
       openMenu(x, y, from, () => {
         const active = card.state.kind === "busy" || card.state.kind === "stalled";
         if (active && !confirm(`${card.name} has a request in flight. Unload anyway?`)) return;
-        unloadModel(card.id).catch((e) => showToast(`Could not unload ${card.name}: ${String(e)}`));
+        let c: Cancel | undefined;
+        if (loading.has(card.id)) {
+          c = cancels.get(card.id) ?? { pending: 0, stopped: false };
+          cancels.set(card.id, c);
+          c.pending++;
+        }
+        unloadModel(card.id).then(
+          () => {
+            if (c) {
+              c.pending--;
+              c.stopped = true;
+            }
+          },
+          (e) => {
+            // Unless another unload stopped it, a load failure still to come is reported again.
+            // One that already arrived (rare: a load outlasts an unload) stays hidden.
+            if (c) c.pending--;
+            showToast(`Could not unload ${card.name}: ${String(e)}`);
+          },
+        );
       });
     },
   };

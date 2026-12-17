@@ -235,6 +235,8 @@ async fn load_and_unload_map_error_statuses() {
     Mock::given(path("/upstream/gone/")).respond_with(ResponseTemplate::new(502)).mount(&server).await;
     Mock::given(path("/api/models/unload/bad")).respond_with(ResponseTemplate::new(500)).mount(&server).await;
     Mock::given(path("/upstream/locked/")).respond_with(ResponseTemplate::new(401)).mount(&server).await;
+    // llama-swap's own key check guards /running too, so a rejected key fails both.
+    Mock::given(path("/running")).respond_with(ResponseTemplate::new(401)).mount(&server).await;
     let client = LlamaSwapClient::new(&server.uri(), None).unwrap();
     assert_eq!(client.load_model("gone").await, Err(ClientError::Http(502)));
     assert_eq!(client.unload_model("bad").await, Err(ClientError::Http(500)));
@@ -340,12 +342,39 @@ async fn load_refused_when_model_is_stopping_or_listed_under_another_id() {
 }
 
 #[tokio::test]
-async fn load_403_is_unauthorized_without_checking_running() {
+async fn load_403_from_a_started_upstream_is_ok() {
+    // An upstream with its own Host check (DNS-rebinding protection) refuses the proxied root
+    // with 403 once llama-swap has started it; the key was never the problem.
     let server = MockServer::start().await;
-    Mock::given(path("/upstream/m/")).respond_with(ResponseTemplate::new(403)).mount(&server).await;
-    Mock::given(path("/running")).respond_with(json_body(RUNNING)).expect(0).mount(&server).await;
+    let body = r#"{"error":{"type":"forbidden","message":"Host 'proxy.example' is not allowed"}}"#;
+    Mock::given(path("/upstream/qwen3-30b/"))
+        .respond_with(ResponseTemplate::new(403).set_body_string(body))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET")).and(path("/running")).respond_with(json_body(RUNNING)).expect(1).mount(&server).await;
     let client = LlamaSwapClient::new(&server.uri(), None).unwrap();
-    assert_eq!(client.load_model("m").await, Err(ClientError::Unauthorized));
+    assert_eq!(client.load_model("qwen3-30b").await, Ok(()));
+}
+
+#[tokio::test]
+async fn load_403_with_model_not_running_is_refused_not_a_key_error() {
+    let server = MockServer::start().await;
+    Mock::given(path("/upstream/m/")).respond_with(ResponseTemplate::new(403).set_body_string("forbidden")).mount(&server).await;
+    mount_running(&server, &[]).await;
+    let client = LlamaSwapClient::new(&server.uri(), None).unwrap();
+    assert_eq!(refused(client.load_model("m").await), "forbidden");
+}
+
+#[tokio::test]
+async fn load_401_or_403_is_unauthorized_when_running_rejects_the_key_too() {
+    let server = MockServer::start().await;
+    Mock::given(path("/upstream/a/")).respond_with(ResponseTemplate::new(401)).mount(&server).await;
+    Mock::given(path("/upstream/b/")).respond_with(ResponseTemplate::new(403)).mount(&server).await;
+    // expect(2): the old code returned Unauthorized without asking /running at all.
+    Mock::given(path("/running")).respond_with(ResponseTemplate::new(403)).expect(2).mount(&server).await;
+    let client = LlamaSwapClient::new(&server.uri(), Some("k".into())).unwrap();
+    assert_eq!(client.load_model("a").await, Err(ClientError::Unauthorized));
+    assert_eq!(client.load_model("b").await, Err(ClientError::Unauthorized));
 }
 
 fn unconfirmed(res: Result<(), ClientError>) -> String {
@@ -367,12 +396,42 @@ async fn load_is_unconfirmed_when_running_fails() {
     let client = LlamaSwapClient::new(&server.uri(), None).unwrap();
     assert_eq!(
         unconfirmed(client.load_model("m").await),
-        "llama-swap answered HTTP 404 and the model list could not be checked: no router for model"
+        "the load answered HTTP 404 and the model list could not be checked: no router for model"
     );
     assert_eq!(
         unconfirmed(client.load_model("e").await),
-        "llama-swap answered HTTP 404 and the model list could not be checked"
+        "the load answered HTTP 404 and the model list could not be checked"
     );
+}
+
+#[tokio::test]
+async fn load_401_or_403_is_unconfirmed_not_a_key_error_when_running_fails_otherwise() {
+    let server = MockServer::start().await;
+    Mock::given(path("/upstream/a/")).respond_with(ResponseTemplate::new(401)).mount(&server).await;
+    Mock::given(path("/upstream/b/")).respond_with(ResponseTemplate::new(403)).mount(&server).await;
+    Mock::given(path("/running")).respond_with(ResponseTemplate::new(500)).mount(&server).await;
+    let client = LlamaSwapClient::new(&server.uri(), Some("k".into())).unwrap();
+    assert_eq!(unconfirmed(client.load_model("a").await), "the load answered HTTP 401 and the model list could not be checked");
+    assert_eq!(unconfirmed(client.load_model("b").await), "the load answered HTTP 403 and the model list could not be checked");
+}
+
+#[tokio::test]
+async fn load_401_from_a_started_upstream_is_ok() {
+    // An upstream with its own key (llama-server --api-key) refuses the bare root once started.
+    let server = MockServer::start().await;
+    Mock::given(path("/upstream/qwen3-30b/")).respond_with(ResponseTemplate::new(401)).mount(&server).await;
+    Mock::given(method("GET")).and(path("/running")).respond_with(json_body(RUNNING)).expect(1).mount(&server).await;
+    let client = LlamaSwapClient::new(&server.uri(), Some("k".into())).unwrap();
+    assert_eq!(client.load_model("qwen3-30b").await, Ok(()));
+}
+
+#[tokio::test]
+async fn load_404_is_unauthorized_when_running_rejects_the_key() {
+    let server = MockServer::start().await;
+    Mock::given(path("/upstream/m/")).respond_with(ResponseTemplate::new(404)).mount(&server).await;
+    Mock::given(path("/running")).respond_with(ResponseTemplate::new(401)).mount(&server).await;
+    let client = LlamaSwapClient::new(&server.uri(), Some("k".into())).unwrap();
+    assert_eq!(client.load_model("m").await, Err(ClientError::Unauthorized));
 }
 
 #[tokio::test]
