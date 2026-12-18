@@ -300,6 +300,25 @@ function writeFlag(key: string, on: boolean) {
   }
 }
 
+/** The newest release tag whose banner the user dismissed; its badge stays in the header. */
+const DISMISSED_UPDATE_KEY = "llama-swatch.dismissedUpdate";
+
+function readDismissedUpdate(): string | null {
+  try {
+    return localStorage.getItem(DISMISSED_UPDATE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeDismissedUpdate(tag: string) {
+  try {
+    localStorage.setItem(DISMISSED_UPDATE_KEY, tag);
+  } catch {
+    // Storage unavailable: the banner just comes back next launch.
+  }
+}
+
 type View = "models" | "history";
 const VIEW_KEY = "llama-swatch.view";
 
@@ -433,11 +452,22 @@ export function createDashboard(settingsView: SettingsView, onOpenSettings: () =
     h("span", { class: "banner-actions" }, keepChecking, stopChecking),
   );
   checkNotice.hidden = settings.checkForUpdates !== null || checkAnswer !== null;
+  // Shown when a newer release is found, until dismissed for that release.
+  const updateText = h("span", {});
+  const openUpdate = h("button", { type: "button" }, "Open release page");
+  const dismissUpdate = h("button", { type: "button" }, "Dismiss");
+  const updateNotice = h(
+    "div",
+    { class: "banner banner-info", role: "region", "aria-label": "Update available" },
+    updateText,
+    h("span", { class: "banner-actions" }, openUpdate, dismissUpdate),
+  );
+  updateNotice.hidden = true;
   const answerCheck = (on: boolean) => {
     checkNotice.hidden = true;
     gear.focus(); // the focused button just disappeared
     checkAnswer = on;
-    if (!on) updateBadge.hidden = true;
+    if (!on) updateBadge.hidden = updateNotice.hidden = true;
     answerSaving = setCheckForUpdatesSetting(on).catch((e) =>
       showToast(`Could not save the update setting (you'll be asked again next launch): ${String(e)}`),
     );
@@ -469,7 +499,7 @@ export function createDashboard(settingsView: SettingsView, onOpenSettings: () =
   const history = createHistory();
   // Banner and toast overlay the bottom of the window instead of sitting in
   // the flow, so showing or hiding them never pushes content down.
-  const notices = h("div", { class: "notices" }, checkNotice, banner, toast);
+  const notices = h("div", { class: "notices" }, checkNotice, updateNotice, banner, toast);
   // Keep the page's bottom padding equal to the overlay's height so the last card / History row
   // can always be scrolled fully clear of it. Also publish the scrollbar width (see styles.css).
   const syncOverlay = () => {
@@ -742,10 +772,19 @@ export function createDashboard(settingsView: SettingsView, onOpenSettings: () =
       // "Turn off" this launch, not yet overridden from Settings: a check already in flight
       // must not show its badge afterwards.
       if (settings.checkForUpdates === null && checkAnswer === false) return;
+      const open = () => openRelease(u.tag).catch((e) => showToast(`Could not open the release page: ${String(e)}`));
       updateBadge.textContent = `${u.tag} available`;
       updateBadge.title = `Open the ${u.tag} release page on GitHub`;
       updateBadge.hidden = false;
-      updateBadge.onclick = () => openRelease(u.tag).catch((e) => showToast(`Could not open the release page: ${String(e)}`));
+      updateBadge.onclick = open;
+      updateText.textContent = `Llama Swatch ${u.tag} is available.`;
+      openUpdate.onclick = open;
+      dismissUpdate.onclick = () => {
+        updateNotice.hidden = true;
+        gear.focus(); // the focused button just disappeared
+        writeDismissedUpdate(u.tag);
+      };
+      updateNotice.hidden = readDismissedUpdate() === u.tag;
     },
     update(s) {
       last = s;
