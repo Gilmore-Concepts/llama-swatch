@@ -91,8 +91,10 @@ input, .field select {
 }
 .badge-live { color: var(--green); border-color: color-mix(in srgb, var(--green) 50%, transparent); }
 .badge-warn { color: var(--amber-text); border-color: color-mix(in srgb, var(--amber) 50%, transparent); }
-.badge-update { background: none; cursor: pointer; font-weight: 600; font-family: inherit; line-height: normal; text-transform: none; letter-spacing: normal; color: var(--blue); border-color: color-mix(in srgb, var(--blue) 50%, transparent); }
-.badge-update:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
+.badge-update { background: var(--blue); cursor: pointer; font-weight: 600; font-family: inherit; line-height: normal; text-transform: none; letter-spacing: normal; color: var(--blue-text, #fff); border-color: var(--blue); }
+.badge-update:focus-visible { outline: 2px solid var(--blue-text, #fff); outline-offset: -2px; }
+/* Read by screen readers, never seen. */
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 .version-note { color: var(--amber-text); }
 .icon-button { font-size: 18px; padding: 0; width: 36px; height: 32px; flex: none; display: inline-flex; align-items: center; justify-content: center; }
 .icon-button.pin[aria-pressed="true"] { background: var(--blue); border-color: var(--blue); color: var(--blue-text, #fff); }
