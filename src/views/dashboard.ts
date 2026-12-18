@@ -463,6 +463,8 @@ export function createDashboard(settingsView: SettingsView, onOpenSettings: () =
     h("span", { class: "banner-actions" }, openUpdate, dismissUpdate),
   );
   updateNotice.hidden = true;
+  // Present from the start, so screen readers announce the text when the check sets it.
+  const updateAnnounce = h("span", { class: "sr-only", "aria-live": "polite" });
   const answerCheck = (on: boolean) => {
     checkNotice.hidden = true;
     gear.focus(); // the focused button just disappeared
@@ -499,7 +501,7 @@ export function createDashboard(settingsView: SettingsView, onOpenSettings: () =
   const history = createHistory();
   // Banner and toast overlay the bottom of the window instead of sitting in
   // the flow, so showing or hiding them never pushes content down.
-  const notices = h("div", { class: "notices" }, checkNotice, updateNotice, banner, toast);
+  const notices = h("div", { class: "notices" }, checkNotice, updateNotice, banner, toast, updateAnnounce);
   // Keep the page's bottom padding equal to the overlay's height so the last card / History row
   // can always be scrolled fully clear of it. Also publish the scrollbar width (see styles.css).
   const syncOverlay = () => {
@@ -785,6 +787,7 @@ export function createDashboard(settingsView: SettingsView, onOpenSettings: () =
         writeDismissedUpdate(u.tag);
       };
       updateNotice.hidden = readDismissedUpdate() === u.tag;
+      if (!updateNotice.hidden) updateAnnounce.textContent = updateText.textContent;
     },
     update(s) {
       last = s;
