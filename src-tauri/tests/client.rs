@@ -377,6 +377,28 @@ async fn load_5xx_reason_is_redacted_after_json_decoding() {
 }
 
 #[tokio::test]
+async fn load_5xx_rejects_bodies_over_the_cap() {
+    let server = MockServer::start().await;
+    let json = r#"{"error":"oom","src":"llama-swap"}"#;
+    for (id, len) in [("under", 4095), ("exact", 4096), ("over", 4097), ("large", 5000)] {
+        let body = format!("{json}{}", " ".repeat(len - json.len()));
+        Mock::given(path(format!("/upstream/{id}/")))
+            .respond_with(ResponseTemplate::new(500).set_body_string(body))
+            .mount(&server)
+            .await;
+    }
+    for key in [None, Some("sk-secret-123".into())] {
+        let client = LlamaSwapClient::new(&server.uri(), key).unwrap();
+        for id in ["under", "exact"] {
+            assert_eq!(client.load_model(id).await, Err(ClientError::LoadFailed("oom".into())));
+        }
+        for id in ["over", "large"] {
+            assert_eq!(client.load_model(id).await, Err(ClientError::Http(500)));
+        }
+    }
+}
+
+#[tokio::test]
 async fn load_5xx_without_llama_swaps_error_json_stays_plain() {
     let server = MockServer::start().await;
     // From the model, not llama-swap; empty; and llama-swap JSON with an empty reason.

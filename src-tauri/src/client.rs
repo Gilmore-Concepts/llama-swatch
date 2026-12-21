@@ -212,16 +212,20 @@ impl LlamaSwapClient {
         if !status.is_client_error() && !status.is_server_error() {
             return Self::check(resp).map(drop);
         }
-        // Read a little past the cap so a key straddling it is redacted whole; a longer key cut
-        // at the end is still masked by `redact`'s trailing-prefix check.
         let key = self.key.as_deref();
-        let ahead = key.map_or(0, |k| k.len().min(REFUSAL_KEY_READ_AHEAD));
-        let (body, truncated) = read_capped(resp, REFUSAL_BODY_CAP + ahead).await;
         let code = status.as_u16();
         if status.is_server_error() {
             // A 5xx may come from the started model too; only llama-swap's own error is explained.
+            let (body, truncated) = read_capped(resp, REFUSAL_BODY_CAP + 1).await;
+            if truncated || body.len() > REFUSAL_BODY_CAP {
+                return Err(ClientError::Http(code));
+            }
             return Err(llama_swap_error(&body, key).map_or(ClientError::Http(code), ClientError::LoadFailed));
         }
+        // Read a little past the cap so a key straddling it is redacted whole; a longer key cut
+        // at the end is still masked by `redact`'s trailing-prefix check.
+        let ahead = key.map_or(0, |k| k.len().min(REFUSAL_KEY_READ_AHEAD));
+        let (body, truncated) = read_capped(resp, REFUSAL_BODY_CAP + ahead).await;
         let reason = sanitize_reason(&redact(&body, key, truncated));
         match self.running().await {
             Ok(running)
