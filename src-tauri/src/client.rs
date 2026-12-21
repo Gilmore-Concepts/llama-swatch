@@ -217,13 +217,12 @@ impl LlamaSwapClient {
         let key = self.key.as_deref();
         let ahead = key.map_or(0, |k| k.len().min(REFUSAL_KEY_READ_AHEAD));
         let (body, truncated) = read_capped(resp, REFUSAL_BODY_CAP + ahead).await;
-        let text = redact(&body, key, truncated);
         let code = status.as_u16();
         if status.is_server_error() {
             // A 5xx may come from the started model too; only llama-swap's own error is explained.
-            return Err(llama_swap_error(&text).map_or(ClientError::Http(code), ClientError::LoadFailed));
+            return Err(llama_swap_error(&body, key).map_or(ClientError::Http(code), ClientError::LoadFailed));
         }
-        let reason = sanitize_reason(&text);
+        let reason = sanitize_reason(&redact(&body, key, truncated));
         match self.running().await {
             Ok(running)
                 if running.iter().any(|m| m.model == id && matches!(m.state.as_str(), "ready" | "starting")) =>
@@ -331,20 +330,23 @@ fn redact(body: &[u8], key: Option<&str>, truncated: bool) -> String {
 
 /// Server text made safe to show: control, bidi and zero-width characters become spaces,
 /// whitespace runs collapse, and the result is cut to [`REFUSAL_REASON_CHARS`] characters.
-/// The reason in llama-swap's JSON error body (`{"error": ..., "src": "llama-swap"}`), sanitized
-/// and with a hint added for a start command that exited early. `None` for any other body.
-fn llama_swap_error(text: &str) -> Option<String> {
+/// The reason in llama-swap's JSON error body (`{"error": ..., "src": "llama-swap"}`), redacted,
+/// sanitized and with a hint added for a start command that exited early. `None` for any other
+/// body, including one cut short by the read cap. The body is parsed before redacting: JSON
+/// escapes can spell the key so a pass over the raw bytes misses it, and redacting a URL's query
+/// in the raw bytes can cut into the JSON around it.
+fn llama_swap_error(body: &[u8], key: Option<&str>) -> Option<String> {
     #[derive(serde::Deserialize)]
     struct ErrorBody {
         error: String,
         src: String,
     }
-    let e: ErrorBody = serde_json::from_str(text).ok()?;
+    let e: ErrorBody = serde_json::from_slice(body).ok()?;
     if e.src != "llama-swap" {
         return None;
     }
     let reason = e.error.strip_prefix("unspecific error: ").unwrap_or(&e.error);
-    let mut reason = sanitize_reason(reason);
+    let mut reason = sanitize_reason(&redact(reason.as_bytes(), key, false));
     if reason.is_empty() {
         return None;
     }

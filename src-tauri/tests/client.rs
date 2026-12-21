@@ -364,6 +364,19 @@ async fn load_5xx_reason_is_redacted_and_other_errors_get_no_hint() {
 }
 
 #[tokio::test]
+async fn load_5xx_reason_is_redacted_after_json_decoding() {
+    let server = MockServer::start().await;
+    // JSON escapes hide the key from a pass over the raw bytes; decoding brings it back.
+    let body = r#"{"error":"bad key \u0073k-secret-123 and http://u:pw@h/x?k=v","src":"llama-swap"}"#;
+    Mock::given(path("/upstream/m/")).respond_with(ResponseTemplate::new(500).set_body_string(body)).mount(&server).await;
+    let client = LlamaSwapClient::new(&server.uri(), Some("sk-secret-123".into())).unwrap();
+    let err = client.load_model("m").await.unwrap_err();
+    let ClientError::LoadFailed(reason) = &err else { panic!("expected LoadFailed, got {err:?}") };
+    assert!(!reason.contains("secret-123"), "key leaked: {reason}");
+    assert!(!reason.contains("pw@") && !reason.contains("k=v"), "URL credentials or query leaked: {reason}");
+}
+
+#[tokio::test]
 async fn load_5xx_without_llama_swaps_error_json_stays_plain() {
     let server = MockServer::start().await;
     // From the model, not llama-swap; empty; and llama-swap JSON with an empty reason.
