@@ -270,11 +270,13 @@ fn load_error_reason(body: &[u8], key: Option<&str>) -> Option<String> {
     }
     let reason = json.get("error")?.as_str()?.trim();
     let reason = reason.strip_prefix("unspecific error: ").unwrap_or(reason);
-    let reason = sanitize_reason(&redact(reason.as_bytes(), key, false));
+    let redacted = redact(reason.as_bytes(), key, false);
+    let premature_exit = redacted.to_ascii_lowercase().contains("exited prematurely");
+    let reason = sanitize_reason(&redacted);
     if reason.is_empty() {
         return None;
     }
-    let hint = if reason.to_ascii_lowercase().contains("exited prematurely") {
+    let hint = if premature_exit || reason.to_ascii_lowercase().contains("exited prematurely") {
         " The model's start command stopped early; check llama-swap's logs for why."
     } else {
         ""
