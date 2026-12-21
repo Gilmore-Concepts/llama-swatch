@@ -43,6 +43,8 @@ pub enum ClientError {
     /// Holds llama-swap's reason, already sanitized for display (no key, URL credentials or query).
     #[error("llama-swap refused it: {0}")]
     LoadRefused(String),
+    #[error("llama-swap could not start the model: {0}")]
+    LoadFailed(String),
     /// llama-swap answered a load with a 4xx and `/running` could not be read to tell whether the
     /// model started. Holds the whole message, already sanitized for display.
     #[error("{0}")]
@@ -194,7 +196,8 @@ impl LlamaSwapClient {
     /// is [`ClientError::Unauthorized`]. 401 and 403 take the same path: they may come from the
     /// started upstream (an engine with its own Host check refuses a proxied name with 403) and
     /// not from llama-swap, so they mean a rejected key only when `/running`, behind the same key
-    /// check, is refused too. 5xx, redirects and network errors fail as for any other call.
+    /// check, is refused too. A llama-swap JSON error provides the reason for a failed load;
+    /// other 5xx, redirects and network errors fail as for any other call.
     pub async fn load_model(&self, id: &str) -> Result<(), ClientError> {
         let path = format!("/upstream/{}/", encode_segment(id)?);
         let resp = self
@@ -204,6 +207,15 @@ impl LlamaSwapClient {
             .await
             .map_err(|e| ClientError::Unreachable(describe(e)))?;
         let status = resp.status();
+        if status.is_server_error() {
+            let code = status.as_u16();
+            let reason = tokio::time::timeout(REQUEST_TIMEOUT, read_limited(resp, REFUSAL_BODY_CAP))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|body| load_error_reason(&body, self.key.as_deref()));
+            return Err(reason.map_or(ClientError::Http(code), ClientError::LoadFailed));
+        }
         if !status.is_client_error() {
             return Self::check(resp).map(drop);
         }
@@ -212,6 +224,9 @@ impl LlamaSwapClient {
         let key = self.key.as_deref();
         let ahead = key.map_or(0, |k| k.len().min(REFUSAL_KEY_READ_AHEAD));
         let (body, truncated) = read_capped(resp, REFUSAL_BODY_CAP + ahead).await;
+        let load_failure = (!truncated && body.len() <= REFUSAL_BODY_CAP)
+            .then(|| load_error_reason(&body, key))
+            .flatten();
         let reason = sanitize_reason(&redact(&body, key, truncated));
         let code = status.as_u16();
         match self.running().await {
@@ -220,11 +235,15 @@ impl LlamaSwapClient {
             {
                 Ok(())
             }
-            Ok(_) if reason.is_empty() => Err(ClientError::LoadRefused(format!("HTTP {code}"))),
-            Ok(_) => Err(ClientError::LoadRefused(reason)),
+            Ok(_) => match load_failure {
+                Some(reason) => Err(ClientError::LoadFailed(reason)),
+                None if reason.is_empty() => Err(ClientError::LoadRefused(format!("HTTP {code}"))),
+                None => Err(ClientError::LoadRefused(reason)),
+            },
             Err(ClientError::Unauthorized) => Err(ClientError::Unauthorized),
             Err(_) => {
                 let mut msg = format!("the load answered HTTP {code} and the model list could not be checked");
+                let reason = load_failure.map(|r| format!("llama-swap could not start the model: {r}")).unwrap_or(reason);
                 if !reason.is_empty() {
                     msg = format!("{msg}: {reason}");
                 }
@@ -242,6 +261,25 @@ impl LlamaSwapClient {
     pub async fn events(&self) -> Result<Response, ClientError> {
         Self::send(self.get("/api/events").header("Accept", "text/event-stream")).await
     }
+}
+
+fn load_error_reason(body: &[u8], key: Option<&str>) -> Option<String> {
+    let json: serde_json::Value = serde_json::from_slice(body).ok()?;
+    if json.get("src")?.as_str()? != "llama-swap" {
+        return None;
+    }
+    let reason = json.get("error")?.as_str()?.trim();
+    let reason = reason.strip_prefix("unspecific error: ").unwrap_or(reason);
+    let reason = sanitize_reason(&redact(reason.as_bytes(), key, false));
+    if reason.is_empty() {
+        return None;
+    }
+    let hint = if reason.to_ascii_lowercase().contains("exited prematurely") {
+        " The model's start command stopped early; check llama-swap's logs for why."
+    } else {
+        ""
+    };
+    Some(format!("{reason}{hint}"))
 }
 
 /// The whole body, refused as soon as it passes `cap` so no more than `cap` bytes are held. A

@@ -331,6 +331,92 @@ async fn load_5xx_is_an_error_without_checking_running() {
 }
 
 #[tokio::test]
+async fn load_reports_llama_swap_error_and_premature_exit_hint() {
+    let server = MockServer::start().await;
+    let body = r#"{"error":"unspecific error: upstream command exited prematurely","src":"llama-swap"}"#;
+    Mock::given(path("/upstream/m/")).respond_with(ResponseTemplate::new(500).set_body_string(body)).mount(&server).await;
+    Mock::given(path("/running")).respond_with(json_body(RUNNING)).expect(0).mount(&server).await;
+    let client = LlamaSwapClient::new(&server.uri(), None).unwrap();
+    assert_eq!(
+        client.load_model("m").await.unwrap_err().to_string(),
+        "llama-swap could not start the model: upstream command exited prematurely The model's start command stopped early; check llama-swap's logs for why."
+    );
+}
+
+#[tokio::test]
+async fn load_5xx_falls_back_to_status_for_unrecognized_or_oversized_bodies() {
+    let server = MockServer::start().await;
+    let bodies = [
+        String::new(),
+        "not json".into(),
+        r#"{"error":"bad","src":"upstream"}"#.into(),
+        r#"{"error":"bad"}"#.into(),
+        r#"{"error":{"message":"bad"},"src":"llama-swap"}"#.into(),
+        r#"{"error":"  ","src":"llama-swap"}"#.into(),
+        format!(r#"{{"error":"bad","src":"llama-swap","padding":"{}"}}"#, "x".repeat(4096)),
+    ];
+    for (i, body) in bodies.into_iter().enumerate() {
+        Mock::given(path(format!("/upstream/{i}/")))
+            .respond_with(ResponseTemplate::new(500).set_body_string(body))
+            .mount(&server)
+            .await;
+    }
+    let client = LlamaSwapClient::new(&server.uri(), None).unwrap();
+    for i in 0..7 {
+        assert_eq!(client.load_model(&i.to_string()).await, Err(ClientError::Http(500)));
+    }
+}
+
+#[tokio::test]
+async fn load_json_reason_is_decoded_before_redaction_and_sanitized() {
+    let server = MockServer::start().await;
+    let body = r#"{"error":"bad \u0073ecret http://example.com/x?token=abc \u202econtrol","src":"llama-swap"}"#;
+    Mock::given(path("/upstream/m/")).respond_with(ResponseTemplate::new(500).set_body_string(body)).mount(&server).await;
+    let client = LlamaSwapClient::new(&server.uri(), Some("secret".into())).unwrap();
+    assert_eq!(
+        client.load_model("m").await.unwrap_err().to_string(),
+        "llama-swap could not start the model: bad <redacted> http://example.com/x control"
+    );
+}
+
+#[tokio::test]
+async fn load_4xx_json_reason_still_checks_running() {
+    let server = MockServer::start().await;
+    let body = r#"{"error":"could not start","src":"llama-swap"}"#;
+    Mock::given(path("/upstream/m/")).respond_with(ResponseTemplate::new(409).set_body_string(body)).mount(&server).await;
+    Mock::given(path("/upstream/qwen3-30b/"))
+        .respond_with(ResponseTemplate::new(409).set_body_string(body))
+        .mount(&server)
+        .await;
+    Mock::given(path("/running")).respond_with(json_body(RUNNING)).expect(2).mount(&server).await;
+    let client = LlamaSwapClient::new(&server.uri(), None).unwrap();
+    assert_eq!(client.load_model("m").await, Err(ClientError::LoadFailed("could not start".into())));
+    assert_eq!(client.load_model("qwen3-30b").await, Ok(()));
+}
+
+#[tokio::test]
+async fn load_4xx_json_reason_when_running_is_unavailable() {
+    let server = MockServer::start().await;
+    let body = r#"{"error":"bad \u0073ecret","src":"llama-swap"}"#;
+    Mock::given(path("/upstream/m/")).respond_with(ResponseTemplate::new(409).set_body_string(body)).mount(&server).await;
+    Mock::given(path("/running")).respond_with(ResponseTemplate::new(500)).mount(&server).await;
+    let client = LlamaSwapClient::new(&server.uri(), Some("secret".into())).unwrap();
+    assert_eq!(
+        client.load_model("m").await.unwrap_err().to_string(),
+        "the load answered HTTP 409 and the model list could not be checked: llama-swap could not start the model: bad <redacted>"
+    );
+}
+
+#[tokio::test]
+async fn load_json_reason_is_limited_to_200_characters() {
+    let server = MockServer::start().await;
+    let body = serde_json::json!({"error": "x".repeat(300), "src": "llama-swap"}).to_string();
+    Mock::given(path("/upstream/m/")).respond_with(ResponseTemplate::new(503).set_body_string(body)).mount(&server).await;
+    let client = LlamaSwapClient::new(&server.uri(), None).unwrap();
+    assert_eq!(client.load_model("m").await, Err(ClientError::LoadFailed(format!("{}…", "x".repeat(199)))));
+}
+
+#[tokio::test]
 async fn load_refused_when_model_is_stopping_or_listed_under_another_id() {
     let server = MockServer::start().await;
     Mock::given(path("/upstream/m/")).respond_with(ResponseTemplate::new(409).set_body_string("no")).mount(&server).await;
