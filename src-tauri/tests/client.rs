@@ -331,6 +331,93 @@ async fn load_5xx_is_an_error_without_checking_running() {
 }
 
 #[tokio::test]
+async fn load_5xx_from_llama_swap_shows_its_reason() {
+    let server = MockServer::start().await;
+    let body = r#"{"error":"unspecific error: upstream command exited prematurely","src":"llama-swap"}"#;
+    Mock::given(path("/upstream/m/")).respond_with(ResponseTemplate::new(500).set_body_string(body)).mount(&server).await;
+    Mock::given(path("/running")).respond_with(json_body(RUNNING)).expect(0).mount(&server).await;
+    let client = LlamaSwapClient::new(&server.uri(), None).unwrap();
+    let err = client.load_model("m").await.unwrap_err();
+    assert_eq!(
+        err,
+        ClientError::LoadFailed(
+            "upstream command exited prematurely (the model's start command stopped early; llama-swap's log says why)".into()
+        )
+    );
+    assert_eq!(
+        err.to_string(),
+        "llama-swap could not start the model: upstream command exited prematurely (the model's start command stopped early; llama-swap's log says why)"
+    );
+}
+
+#[tokio::test]
+async fn load_5xx_reason_is_redacted_and_other_errors_get_no_hint() {
+    let server = MockServer::start().await;
+    let body = r#"{"error":"bad key sk-secret-123 in config","src":"llama-swap"}"#;
+    Mock::given(path("/upstream/m/")).respond_with(ResponseTemplate::new(503).set_body_string(body)).mount(&server).await;
+    let client = LlamaSwapClient::new(&server.uri(), Some("sk-secret-123".into())).unwrap();
+    let err = client.load_model("m").await.unwrap_err();
+    let ClientError::LoadFailed(reason) = &err else { panic!("expected LoadFailed, got {err:?}") };
+    assert!(!reason.contains("sk-secret-123"), "key leaked: {reason}");
+    assert!(reason.starts_with("bad key "), "{reason}");
+    assert!(!reason.contains("start command"), "hint on the wrong error: {reason}");
+}
+
+#[tokio::test]
+async fn load_5xx_reason_is_redacted_after_json_decoding() {
+    let server = MockServer::start().await;
+    // JSON escapes hide the key from a pass over the raw bytes; decoding brings it back.
+    let body = r#"{"error":"bad key \u0073k-secret-123 and http://u:pw@h/x?k=v","src":"llama-swap"}"#;
+    Mock::given(path("/upstream/m/")).respond_with(ResponseTemplate::new(500).set_body_string(body)).mount(&server).await;
+    let client = LlamaSwapClient::new(&server.uri(), Some("sk-secret-123".into())).unwrap();
+    let err = client.load_model("m").await.unwrap_err();
+    let ClientError::LoadFailed(reason) = &err else { panic!("expected LoadFailed, got {err:?}") };
+    assert!(!reason.contains("secret-123"), "key leaked: {reason}");
+    assert!(!reason.contains("pw@") && !reason.contains("k=v"), "URL credentials or query leaked: {reason}");
+}
+
+#[tokio::test]
+async fn load_5xx_rejects_bodies_over_the_cap() {
+    let server = MockServer::start().await;
+    let json = r#"{"error":"oom","src":"llama-swap"}"#;
+    for (id, len) in [("under", 4095), ("exact", 4096), ("over", 4097), ("large", 5000)] {
+        let body = format!("{json}{}", " ".repeat(len - json.len()));
+        Mock::given(path(format!("/upstream/{id}/")))
+            .respond_with(ResponseTemplate::new(500).set_body_string(body))
+            .mount(&server)
+            .await;
+    }
+    for key in [None, Some("sk-secret-123".into())] {
+        let client = LlamaSwapClient::new(&server.uri(), key).unwrap();
+        for id in ["under", "exact"] {
+            assert_eq!(client.load_model(id).await, Err(ClientError::LoadFailed("oom".into())));
+        }
+        for id in ["over", "large"] {
+            assert_eq!(client.load_model(id).await, Err(ClientError::Http(500)));
+        }
+    }
+}
+
+#[tokio::test]
+async fn load_5xx_without_llama_swaps_error_json_stays_plain() {
+    let server = MockServer::start().await;
+    // From the model, not llama-swap; empty; and llama-swap JSON with an empty reason.
+    Mock::given(path("/upstream/a/"))
+        .respond_with(ResponseTemplate::new(500).set_body_string(r#"{"error":"oom","src":"upstream"}"#))
+        .mount(&server)
+        .await;
+    Mock::given(path("/upstream/b/")).respond_with(ResponseTemplate::new(502)).mount(&server).await;
+    Mock::given(path("/upstream/c/"))
+        .respond_with(ResponseTemplate::new(500).set_body_string(r#"{"error":"  ","src":"llama-swap"}"#))
+        .mount(&server)
+        .await;
+    let client = LlamaSwapClient::new(&server.uri(), None).unwrap();
+    assert_eq!(client.load_model("a").await, Err(ClientError::Http(500)));
+    assert_eq!(client.load_model("b").await, Err(ClientError::Http(502)));
+    assert_eq!(client.load_model("c").await, Err(ClientError::Http(500)));
+}
+
+#[tokio::test]
 async fn load_refused_when_model_is_stopping_or_listed_under_another_id() {
     let server = MockServer::start().await;
     Mock::given(path("/upstream/m/")).respond_with(ResponseTemplate::new(409).set_body_string("no")).mount(&server).await;

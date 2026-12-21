@@ -47,6 +47,10 @@ pub enum ClientError {
     /// model started. Holds the whole message, already sanitized for display.
     #[error("{0}")]
     LoadUnconfirmed(String),
+    /// llama-swap answered a load with a 5xx and its own JSON error. Holds that reason, already
+    /// sanitized for display, plus a hint for the causes llama-swap words vaguely.
+    #[error("llama-swap could not start the model: {0}")]
+    LoadFailed(String),
     #[error("invalid model id")]
     InvalidModelId,
     #[error("unexpected response: {0}")]
@@ -194,7 +198,8 @@ impl LlamaSwapClient {
     /// is [`ClientError::Unauthorized`]. 401 and 403 take the same path: they may come from the
     /// started upstream (an engine with its own Host check refuses a proxied name with 403) and
     /// not from llama-swap, so they mean a rejected key only when `/running`, behind the same key
-    /// check, is refused too. 5xx, redirects and network errors fail as for any other call.
+    /// check, is refused too. A 5xx carrying llama-swap's own JSON error is LoadFailed with its reason;
+    /// any other 5xx is Http. Redirects and network errors fail as for any other call.
     pub async fn load_model(&self, id: &str) -> Result<(), ClientError> {
         let path = format!("/upstream/{}/", encode_segment(id)?);
         let resp = self
@@ -204,16 +209,24 @@ impl LlamaSwapClient {
             .await
             .map_err(|e| ClientError::Unreachable(describe(e)))?;
         let status = resp.status();
-        if !status.is_client_error() {
+        if !status.is_client_error() && !status.is_server_error() {
             return Self::check(resp).map(drop);
+        }
+        let key = self.key.as_deref();
+        let code = status.as_u16();
+        if status.is_server_error() {
+            // A 5xx may come from the started model too; only llama-swap's own error is explained.
+            let (body, truncated) = read_capped(resp, REFUSAL_BODY_CAP + 1).await;
+            if truncated || body.len() > REFUSAL_BODY_CAP {
+                return Err(ClientError::Http(code));
+            }
+            return Err(llama_swap_error(&body, key).map_or(ClientError::Http(code), ClientError::LoadFailed));
         }
         // Read a little past the cap so a key straddling it is redacted whole; a longer key cut
         // at the end is still masked by `redact`'s trailing-prefix check.
-        let key = self.key.as_deref();
         let ahead = key.map_or(0, |k| k.len().min(REFUSAL_KEY_READ_AHEAD));
         let (body, truncated) = read_capped(resp, REFUSAL_BODY_CAP + ahead).await;
         let reason = sanitize_reason(&redact(&body, key, truncated));
-        let code = status.as_u16();
         match self.running().await {
             Ok(running)
                 if running.iter().any(|m| m.model == id && matches!(m.state.as_str(), "ready" | "starting")) =>
@@ -321,6 +334,32 @@ fn redact(body: &[u8], key: Option<&str>, truncated: bool) -> String {
 
 /// Server text made safe to show: control, bidi and zero-width characters become spaces,
 /// whitespace runs collapse, and the result is cut to [`REFUSAL_REASON_CHARS`] characters.
+/// The reason in llama-swap's JSON error body (`{"error": ..., "src": "llama-swap"}`), redacted,
+/// sanitized and with a hint added for a start command that exited early. `None` for any other
+/// body, including one cut short by the read cap. The body is parsed before redacting: JSON
+/// escapes can spell the key so a pass over the raw bytes misses it, and redacting a URL's query
+/// in the raw bytes can cut into the JSON around it.
+fn llama_swap_error(body: &[u8], key: Option<&str>) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct ErrorBody {
+        error: String,
+        src: String,
+    }
+    let e: ErrorBody = serde_json::from_slice(body).ok()?;
+    if e.src != "llama-swap" {
+        return None;
+    }
+    let reason = e.error.strip_prefix("unspecific error: ").unwrap_or(&e.error);
+    let mut reason = sanitize_reason(&redact(reason.as_bytes(), key, false));
+    if reason.is_empty() {
+        return None;
+    }
+    if reason.contains("exited prematurely") {
+        reason.push_str(" (the model's start command stopped early; llama-swap's log says why)");
+    }
+    Some(reason)
+}
+
 fn sanitize_reason(text: &str) -> String {
     let cleaned: String = text
         .chars()
