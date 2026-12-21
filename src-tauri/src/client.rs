@@ -222,7 +222,7 @@ impl LlamaSwapClient {
         // Read a little past the cap so a key straddling it is redacted whole; a longer key cut
         // at the end is still masked by `redact`'s trailing-prefix check.
         let key = self.key.as_deref();
-        let ahead = key.map_or(0, |k| k.len().min(REFUSAL_KEY_READ_AHEAD));
+        let ahead = key.map_or(1, |k| k.len().clamp(1, REFUSAL_KEY_READ_AHEAD));
         let (body, truncated) = read_capped(resp, REFUSAL_BODY_CAP + ahead).await;
         let load_failure = (!truncated && body.len() <= REFUSAL_BODY_CAP)
             .then(|| load_error_reason(&body, key))
