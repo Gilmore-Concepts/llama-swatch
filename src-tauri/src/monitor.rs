@@ -271,13 +271,13 @@ impl MonitorState {
             let oldest = self.activity.iter().map(|a| a.id).min();
             let newest = self.activity.iter().map(|a| a.id).max();
             let spans_kept = oldest.is_some_and(|o| o <= kept) && !self.activity.iter().any(|a| a.id == kept);
-            if newest.is_none_or(|n| n < kept) || spans_kept {
+            if newest.map_or(true, |n| n < kept) || spans_kept {
                 self.last_request = None;
             }
         }
         let found = self.activity.iter().filter(|a| t(a) != (0, 0, 0)).max_by_key(|a| a.id);
         if let Some(a) = found {
-            if self.last_request.as_ref().is_none_or(|(kept, _)| a.id > *kept) {
+            if self.last_request.as_ref().map_or(true, |(kept, _)| a.id > *kept) {
                 let (input_tokens, cache_tokens, output_tokens) = t(a);
                 let lr = LastRequest { model: a.model.clone(), input_tokens, cache_tokens, output_tokens };
                 self.last_request = Some((a.id, lr));
